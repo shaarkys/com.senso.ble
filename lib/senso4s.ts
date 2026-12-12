@@ -69,6 +69,7 @@ export type LevelInterpretation = {
 };
 
 export type Senso4sAdvertisementData = LevelInterpretation & {
+  headerAnomalies: AnomalyType[];
   manufacturerId: number;
   macAddress: string;
   name: string;
@@ -105,10 +106,7 @@ export function isSenso4sAdvertisement(advertisement: {
     return true;
   }
 
-  const name = advertisement.localName || '';
-  const serviceUuids = advertisement.serviceUuids || [];
-  return name.toUpperCase().startsWith(DEVICE_NAME_PREFIX)
-    || serviceUuids.some((uuid) => normalizeUuid(uuid) === SCAN_FILTER_UUID);
+  return hasSensoIdentity(advertisement);
 }
 
 export function parseAdvertisement(advertisement: {
@@ -116,8 +114,9 @@ export function parseAdvertisement(advertisement: {
   serviceUuids?: string[];
   manufacturerData?: Buffer;
 }): Senso4sAdvertisementData | null {
+  if (!advertisement) return null;
   const { manufacturerData } = advertisement;
-  if (!manufacturerData || manufacturerData.length < 11) {
+  if (!Buffer.isBuffer(manufacturerData) || manufacturerData.length < 11) {
     return null;
   }
 
@@ -142,7 +141,7 @@ export function parseAdvertisement(advertisement: {
 
   const flagsByte = data[0];
   const levelByte = data[1];
-  const batteryPercent = clamp(data[4], 0, 100);
+  const batteryPercent = levelByte === 0xfe ? 0 : clamp(data[4], 0, 100);
   const macBytes = data.length >= 12 ? data.subarray(6, 12) : Buffer.alloc(6);
   const modelNibble = flagsByte >> 4;
   const isPlusModel = modelNibble < 0x8;
@@ -157,6 +156,7 @@ export function parseAdvertisement(advertisement: {
     }
   }
 
+  const headerAnomalies = [...anomalies];
   const level = interpretLevelByte(levelByte);
   for (const anomaly of level.anomalies) {
     if (!anomalies.includes(anomaly)) {
@@ -170,6 +170,7 @@ export function parseAdvertisement(advertisement: {
     hasError: level.hasError,
     errorCode: level.errorCode,
     anomalies,
+    headerAnomalies,
     manufacturerId,
     macAddress: Array.from(macBytes).map((byte) => byte.toString(16).padStart(2, '0').toUpperCase()).join(':'),
     name: advertisement.localName || DEVICE_NAME_PREFIX,
@@ -183,10 +184,10 @@ function hasSensoIdentity(advertisement: {
   localName?: string;
   serviceUuids?: string[];
 }): boolean {
-  const name = advertisement.localName || '';
-  const serviceUuids = advertisement.serviceUuids || [];
+  const name = typeof advertisement?.localName === 'string' ? advertisement.localName : '';
+  const serviceUuids = Array.isArray(advertisement?.serviceUuids) ? advertisement.serviceUuids : [];
   return name.toUpperCase().startsWith(DEVICE_NAME_PREFIX)
-    || serviceUuids.some((uuid) => normalizeUuid(uuid) === SCAN_FILTER_UUID);
+    || serviceUuids.some((uuid) => typeof uuid === 'string' && normalizeUuid(uuid) === SCAN_FILTER_UUID);
 }
 
 export function interpretLevelByte(levelByte: number): LevelInterpretation {

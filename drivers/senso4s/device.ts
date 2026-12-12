@@ -1,4 +1,5 @@
 import Homey from 'homey';
+import { bleWork, failureKind } from '../../lib/ble';
 import {
   ANOMALY_NAMES,
   AnomalyType,
@@ -13,7 +14,6 @@ import {
   MIN_CONNECTION_INTERVAL_MINUTES,
   PLUS_CHAR_TEMPERATURE_UUID,
   PLUS_SERVICE_UUID,
-  SCAN_FILTER_UUID,
   SERVICE_UUID,
   USAGE_MODE_NAMES,
   interpretLevelByte,
@@ -73,7 +73,7 @@ type BleAdvertisementLike = {
   rssi: number;
   serviceUuids: string[];
   manufacturerData?: Buffer;
-  connect(): Promise<unknown>;
+  timestamp?: number;
 };
 
 function round(value: number, decimals: number): number {
@@ -86,6 +86,8 @@ module.exports = class Senso4sDevice extends Homey.Device {
   private connectionTimer: NodeJS.Timeout | null = null;
   private advertisementSubscription: { uuid: string; unsubscribe: () => Promise<void> } | null = null;
   private advertisementSubscriptionOperation: Promise<void> | null = null;
+  private refreshingSubscription = false;
+  private subscriptionWait?: AbortController;
   private activeReadOperation: Promise<void> | null = null;
   private activeReadAttemptId = 0;
   private activeReadCancellation: { attemptId: number; cancel: (reason: string) => void } | null = null;
@@ -96,14 +98,43 @@ module.exports = class Senso4sDevice extends Homey.Device {
   private lowLevelThreshold = DEFAULT_LOW_LEVEL_THRESHOLD;
   private connectionIntervalMinutes = DEFAULT_CONNECTION_INTERVAL_MINUTES;
   private lastDecodedAdvertisementAt = 0;
-  private lastHandledSubscriptionAdvertisementAt = 0;
-  private lastHandledSubscriptionAdvertisementFingerprint: string | null = null;
+  private headerAnomalies: AnomalyType[] = [];
+  private lastCommunicationAt = 0;
+  private monitoringStartedAt = 0;
+  private freshnessTimer: NodeJS.Timeout | null = null;
+  private lookup?: Promise<Homey.BleAdvertisement>;
+  private polling = false;
+  private draining = false;
+  private pendingAdvertisement?: {
+    data: NonNullable<ReturnType<typeof parseAdvertisement>>;
+    rssi: number;
+    levelSuperseded?: boolean;
+  };
+
+  private publishing = Promise.resolve();
+  private sdkRead?: Promise<void>;
+  private disconnecting?: Promise<void>;
+  private releasePeripheral?: () => void;
+  private controller?: AbortController;
+  private readonly diagnostics = new Map<string, number>();
+  private checkingConnectivity = false;
+  private initialized = false;
   private readonly deprecatedCapabilities = [
     'alarm_battery',
   ];
 
   async onInit() {
-    this.log('Senso4s device initialized', this.getData());
+    if (this.initialized || this.shuttingDown) return;
+    this.initialized = true;
+    try {
+      await this.initialize();
+    } catch (error) {
+      await this.shutdownBleLifecycle('initialization failed');
+      throw error;
+    }
+  }
+
+  private async initialize() {
     await this.ensureCapabilities();
     await this.removeDeprecatedCapabilities();
     const store = this.getStore();
@@ -111,19 +142,13 @@ module.exports = class Senso4sDevice extends Homey.Device {
       await this.syncPlusModelCapabilities(store.isPlusModel);
     }
     this.loadSettings();
-    await this.startAdvertisementSubscription();
-    if (this.shuttingDown) {
-      return;
-    }
-    await this.updateFromAdvertisement();
-    if (this.shuttingDown) {
-      return;
-    }
-    await this.updateFromConnection();
-    if (this.shuttingDown) {
-      return;
-    }
+    if (this.shuttingDown) return;
+    this.monitoringStartedAt = Date.now();
+    this.scheduleFreshnessCheck();
     this.startTimers();
+    // A pending registration must not prevent polling, or keep Homey waiting for readiness.
+    this.startAdvertisementSubscription().catch((error) => this.reportFailure('subscription', error));
+    this.updateFromAdvertisement(true).catch((error) => this.reportFailure('initial poll', error));
   }
 
   async onAdded() {
@@ -142,13 +167,15 @@ module.exports = class Senso4sDevice extends Homey.Device {
 
     if (changedKeys.includes('connection_interval_minutes')) {
       this.startTimers();
+      this.scheduleFreshnessCheck();
+      if (this.lastCommunicationAt) await this.checkConnectivity();
     }
 
     await this.recalculateDerivedValues();
   }
 
-  async onRenamed(name: string) {
-    this.log('Senso4s device was renamed', name);
+  async onRenamed() {
+    this.log('Senso4s device was renamed');
   }
 
   async onDeleted() {
@@ -179,6 +206,7 @@ module.exports = class Senso4sDevice extends Homey.Device {
 
   private async syncPlusModelCapabilities(isPlusModel: boolean) {
     for (const capability of PLUS_MODEL_CAPABILITIES) {
+      if (this.shuttingDown) return;
       if (isPlusModel && !this.hasCapability(capability)) {
         this.log(`Adding Plus capability ${capability}`);
         await this.addCapability(capability);
@@ -204,11 +232,15 @@ module.exports = class Senso4sDevice extends Homey.Device {
       return;
     }
     this.advertisementTimer = this.homey.setInterval(
-      () => this.updateFromAdvertisement().catch((error) => this.error('Advertisement update failed', error)),
+      () => {
+        if (this.advertisementSubscription && this.hasFreshDecodedAdvertisement()
+          && Date.now() - this.lastDecodedAdvertisementAt < 600000) return;
+        this.updateFromAdvertisement().catch((error) => this.reportFailure('poll', error));
+      },
       this.advertisementSubscription ? 10 * 60 * 1000 : 60 * 1000,
     );
     this.connectionTimer = this.homey.setInterval(
-      () => this.updateFromConnection().catch((error) => this.error('Connected update failed', error)),
+      () => this.updateFromConnection().catch((error) => this.reportFailure('active read', error)),
       this.connectionIntervalMinutes * 60 * 1000,
     );
   }
@@ -266,17 +298,37 @@ module.exports = class Senso4sDevice extends Homey.Device {
           return;
         }
 
-        await subscribeToAdvertisements.call(ble, uuid, async (advertisement) => {
-          if (this.shuttingDown || !this.isAdvertisementForThisDevice(advertisement)) {
-            return;
+        const wait = new AbortController();
+        this.subscriptionWait = wait;
+        const release = await bleWork(ble).acquireSubscription(uuid, wait.signal);
+        this.subscriptionWait = undefined;
+        if (this.shuttingDown || wait.signal.aborted) {
+          release();
+          return;
+        }
+
+        const unsubscribe = async () => {
+          try {
+            await unsubscribeFromAdvertisements.call(ble, uuid);
+          } finally {
+            release();
           }
+        };
+        const registration = { uuid, unsubscribe };
+        try {
+          await subscribeToAdvertisements.call(ble, uuid, async (advertisement) => {
+            if (this.shuttingDown || this.advertisementSubscription !== registration
+              || !this.isAdvertisementForThisDevice(advertisement)) return;
+            await this.handleAdvertisement(advertisement, 'subscription').catch((error) => {
+              this.reportFailure('advertisement callback', error);
+            });
+          });
+        } catch (error) {
+          release();
+          throw error;
+        }
 
-          await this.handleAdvertisement(advertisement, 'subscription');
-        });
-
-        // The SDK resolves void; cleanup must use the exact UUID registered above.
-        const unsubscribe = () => unsubscribeFromAdvertisements.call(ble, uuid);
-        if (this.shuttingDown) {
+        if (this.shuttingDown || this.getStore().peripheralUuid !== uuid) {
           await this.settleWithTimeout(
             Promise.resolve().then(() => unsubscribe()),
             BLE_CLEANUP_TIMEOUT_MS,
@@ -285,13 +337,13 @@ module.exports = class Senso4sDevice extends Homey.Device {
           return;
         }
 
-        this.advertisementSubscription = { uuid, unsubscribe };
+        this.advertisementSubscription = registration;
         if (this.advertisementTimer) {
           this.startTimers();
         }
         this.log('Subscribed to Senso4s BLE advertisements');
       } catch (error) {
-        this.log('BLE advertisement subscription failed, using find/discover fallback', error);
+        this.log('BLE advertisement subscription failed, using find/discover fallback', failureKind(error));
       }
     });
     this.advertisementSubscriptionOperation = operation;
@@ -301,7 +353,31 @@ module.exports = class Senso4sDevice extends Homey.Device {
     } finally {
       if (this.advertisementSubscriptionOperation === operation) {
         this.advertisementSubscriptionOperation = null;
+        this.subscriptionWait = undefined;
       }
+    }
+  }
+
+  private async refreshAdvertisementSubscription() {
+    if (this.refreshingSubscription || this.shuttingDown) return;
+    this.refreshingSubscription = true;
+    try {
+      if (this.advertisementSubscriptionOperation) await this.advertisementSubscriptionOperation;
+      while (!this.shuttingDown) {
+        const requested = this.getStore().peripheralUuid;
+        if (this.advertisementSubscription?.uuid === requested) return;
+        if (this.advertisementSubscription) {
+          const stopping = this.stopAdvertisementSubscription();
+          this.startTimers();
+          await stopping;
+        }
+        await this.startAdvertisementSubscription();
+        // Reconcile only an identity change that arrived during registration.
+        // A failed attempt for the current UUID stays on polling.
+        if (this.getStore().peripheralUuid === requested) return;
+      }
+    } finally {
+      this.refreshingSubscription = false;
     }
   }
 
@@ -331,105 +407,146 @@ module.exports = class Senso4sDevice extends Homey.Device {
     }
   }
 
-  private async findAdvertisement() {
-    const store = this.getStore();
-    const uuid = typeof store.peripheralUuid === 'string' ? store.peripheralUuid : this.getData().id;
+  private findAdvertisement() {
+    if (!this.lookup) {
+      this.lookup = this.lookupAdvertisement().finally(() => {
+        this.lookup = undefined;
+      });
+    }
+    return this.lookup;
+  }
 
-    try {
-      return await this.homey.ble.find(uuid);
-    } catch (error) {
-      this.log(`BLE find failed for ${uuid}, scanning for Senso4s advertisement fallback`);
+  private async lookupAdvertisement() {
+    const { peripheralUuid } = this.getStore();
+    const candidate = typeof peripheralUuid === 'string' && /^[0-9a-f]{12}$/i.test(peripheralUuid)
+      ? peripheralUuid : this.getData().id;
+    let match: Homey.BleAdvertisement | undefined;
+    if (typeof candidate === 'string' && /^[0-9a-f]{12}$/i.test(candidate)) {
+      try {
+        const found = await this.homey.ble.find(candidate);
+        if (this.isAdvertisementForThisDevice(found)) match = found;
+      } catch (error) {
+        this.diagnostic('find fallback', { cause: failureKind(error) });
+      }
     }
 
-    const targetAddress = String(store.address || this.getData().id || '').toUpperCase();
-    const advertisements = await this.homey.ble.discover([SCAN_FILTER_UUID]);
-    const advertisement = advertisements.find((item) => {
-      const address = String(item.address || '').toUpperCase();
-      const parsed = parseAdvertisement(item);
-      return item.uuid === uuid || address === targetAddress || parsed?.macAddress === targetAddress;
-    });
-
-    if (!advertisement) {
-      throw new Error(`Senso4s advertisement not found for ${uuid}`);
+    if (this.shuttingDown || (this.controller?.signal.aborted && !this.polling && !this.advertisementSubscriptionOperation)) {
+      throw new Error('Lookup no longer needed');
     }
-
-    if (advertisement.uuid !== uuid) {
-      await this.setStoreValue('peripheralUuid', advertisement.uuid).catch(() => undefined);
+    if (!match) {
+      const advertisements = await bleWork(this.homey.ble).discover(this.homey.ble);
+      match = advertisements.find((item) => this.isAdvertisementForThisDevice(item));
     }
-
-    return advertisement;
+    if (!match || this.shuttingDown) throw new Error('No matching advertisement');
+    if (match.uuid !== peripheralUuid && /^[0-9a-f]{12}$/i.test(match.uuid)) {
+      await this.storeChanged('peripheralUuid', match.uuid);
+      if (this.getStore().peripheralUuid === match.uuid && typeof peripheralUuid === 'string' && /^[0-9a-f]{12}$/i.test(peripheralUuid)) {
+        this.subscriptionWait?.abort();
+        this.refreshAdvertisementSubscription().catch((error) => this.reportFailure('subscription refresh', error));
+      }
+    }
+    return match;
   }
 
   private isAdvertisementForThisDevice(advertisement: BleAdvertisementLike) {
+    if (!advertisement || typeof advertisement.uuid !== 'string' || !advertisement.uuid) return false;
     const store = this.getStore();
-    const targetUuid = typeof store.peripheralUuid === 'string' ? store.peripheralUuid : undefined;
-    const targetAddress = String(store.address || this.getData().id || '').toUpperCase();
+    const target = String(store.address || this.getData().id || '').toUpperCase();
     const address = String(advertisement.address || '').toUpperCase();
-    const parsed = parseAdvertisement(advertisement);
-
-    return advertisement.uuid === targetUuid || address === targetAddress || parsed?.macAddress === targetAddress;
+    const matchesUuid = advertisement.uuid.toLowerCase() === String(store.peripheralUuid || '').toLowerCase();
+    if (/^[0-9A-F]{12}$/.test(target) && advertisement.uuid.toUpperCase() === target) return true;
+    if (target === '00:00:00:00:00:00') return matchesUuid;
+    if (address && address === target) return true;
+    const mac = parseAdvertisement(advertisement)?.macAddress;
+    if (mac && mac !== '00:00:00:00:00:00' && (mac === target || mac === store.macAddress)) return true;
+    return matchesUuid && (!address || !target || target === advertisement.uuid.toUpperCase());
   }
 
-  private async updateFromAdvertisement() {
+  private async updateFromAdvertisement(initial = false) {
+    if (this.polling || this.shuttingDown) return;
+    this.polling = true;
+    const started = Date.now();
     try {
-      const advertisement = await this.findAdvertisement();
-      await this.handleAdvertisement(advertisement, 'poll');
-    } catch (error) {
-      this.error('Could not read Senso4s advertisement', error);
-      await this.setCapabilityValueIfChanged('alarm_connectivity', true).catch(this.error);
-    }
-  }
-
-  private async handleAdvertisement(
-    advertisement: BleAdvertisementLike,
-    source: 'poll' | 'subscription',
-  ) {
-    if (source === 'subscription' && !this.shouldHandleSubscriptionAdvertisement(advertisement)) {
-      return;
-    }
-
-    const parsed = parseAdvertisement(advertisement);
-
-    this.log('Advertisement raw', JSON.stringify({
-      source,
-      uuid: advertisement.uuid,
-      address: advertisement.address,
-      localName: advertisement.localName,
-      rssi: advertisement.rssi,
-      serviceUuids: advertisement.serviceUuids,
-      manufacturerData: advertisement.manufacturerData?.toString('hex') || null,
-    }));
-
-    await this.setCapabilityValueIfChanged('alarm_connectivity', false);
-    await this.setCapabilityValueIfChanged('measure_rssi', advertisement.rssi);
-    await this.setUpdateMethod('Advertisements');
-
-    if (parsed) {
-      this.lastDecodedAdvertisementAt = Date.now();
-      this.log('Advertisement decoded', JSON.stringify(this.summarizeParsedAdvertisement(parsed)));
-      await this.applyParsedData(parsed);
-    } else {
-      const store = this.getStore();
-      if (store.isPlusModel === false) {
-        await this.syncPlusModelCapabilities(false);
+      // A stalled Homey publication must not suspend future fallback lookups.
+      const advertisement = await this.findAdvertisement().finally(() => {
+        this.polling = false;
+      });
+      if (this.shuttingDown) return;
+      if (Date.now() - started >= this.freshnessMs()) {
+        this.diagnostic('late poll discarded', { elapsedMs: Date.now() - started });
+        await this.checkConnectivity();
+        return;
       }
-      this.log('Advertisement did not contain decodable Senso4s manufacturer data');
+      if (this.lastCommunicationAt <= started) {
+        await this.handleAdvertisement(advertisement, 'poll');
+      }
+      if (initial && !this.shuttingDown && Date.now() - started < ACTIVE_READ_TIMEOUT_MS) {
+        await this.updateFromConnection(advertisement);
+      }
+    } catch (error) {
+      if (this.shuttingDown) return;
+      this.reportFailure('advertisement poll', error);
+      await this.checkConnectivity();
     }
   }
 
-  private async updateFromConnection() {
-    if (this.shuttingDown) {
+  private async handleAdvertisement(advertisement: BleAdvertisementLike, source: 'poll' | 'subscription') {
+    const parsed = parseAdvertisement(advertisement);
+    if (this.shuttingDown) return;
+    if (!parsed) {
+      if (source === 'poll') await this.checkConnectivity();
       return;
     }
+    const now = Date.now();
+    // Only trust plausible epoch milliseconds, never extend a cached sample's age.
+    const stamp = advertisement.timestamp;
+    const seen = typeof stamp === 'number' && stamp > 1e12 && stamp <= now ? stamp : now;
+    if (seen < this.lastCommunicationAt || now - seen >= this.freshnessMs()) return;
+    this.lastDecodedAdvertisementAt = seen;
+    this.headerAnomalies = parsed.headerAnomalies;
+    this.recordCommunication(seen);
+    this.diagnostic('advertisement', { source, ageMs: now - seen });
+
+    // Keep at most one waiting snapshot while Homey processes a slow update.
+    // SDK callbacks can reuse and mutate the same advertisement object.
+    this.pendingAdvertisement = { data: parsed, rssi: advertisement.rssi };
+    if (this.draining) return;
+    this.draining = true;
+    try {
+      while (this.pendingAdvertisement && !this.shuttingDown) {
+        const next = this.pendingAdvertisement;
+        this.pendingAdvertisement = undefined;
+        await this.publish(async () => {
+          if (this.shuttingDown) return;
+          if (Number.isInteger(next.rssi) && next.rssi >= -100 && next.rssi < 0) {
+            await this.setCapabilityValueIfChanged('measure_rssi', next.rssi)
+              .catch((error) => this.reportFailure('advertisement RSSI', error));
+          }
+          if (!next.levelSuperseded) await this.setUpdateMethod('Advertisements');
+          await this.applyParsedData(next.data);
+        }).catch((error) => this.reportFailure('advertisement update', error));
+      }
+    } finally {
+      this.draining = false;
+    }
+  }
+
+  private publish(update: () => Promise<void>) {
+    const operation = this.publishing.then(update);
+    this.publishing = operation.catch(() => undefined);
+    return operation;
+  }
+
+  private async updateFromConnection(advertisement?: Homey.BleAdvertisement) {
+    if (this.shuttingDown || this.sdkRead || this.disconnecting) return;
 
     if (this.activeReadOperation) {
       this.log('Active BLE read skipped because the previous operation is still running');
-      await this.activeReadOperation;
       return;
     }
 
     const attemptId = ++this.activeReadAttemptId;
-    const operation = this.runActiveRead(attemptId);
+    const operation = this.runActiveRead(attemptId, advertisement);
     this.activeReadOperation = operation;
 
     try {
@@ -441,7 +558,10 @@ module.exports = class Senso4sDevice extends Homey.Device {
     }
   }
 
-  private async runActiveRead(attemptId: number) {
+  private async runActiveRead(attemptId: number, advertisement?: Homey.BleAdvertisement) {
+    const started = Date.now();
+    const controller = new AbortController();
+    this.controller = controller;
     let cancelAttempt: (reason: string) => void = () => undefined;
     const cancellationPromise = new Promise<never>((_, reject) => {
       cancelAttempt = (reason) => {
@@ -464,19 +584,26 @@ module.exports = class Senso4sDevice extends Homey.Device {
       }, ACTIVE_READ_TIMEOUT_MS);
     });
 
+    // The local deadline only ends the caller's wait. Keep ownership of the
+    // SDK work and disconnect independently until both have actually settled.
+    this.sdkRead = this.performActiveRead(attemptId, advertisement).finally(() => {
+      this.sdkRead = undefined;
+      if (!this.isActiveReadAttempt(attemptId)) this.diagnostic('late read', { elapsedMs: Date.now() - started });
+      this.releaseIfIdle();
+    });
     try {
       await Promise.race([
-        this.performActiveRead(attemptId),
+        this.sdkRead,
         cancellationPromise,
         timeoutPromise,
       ]);
     } catch (error) {
-      const activeReadError = error as Error & { code?: string };
+      const activeReadError = (error || {}) as Error & { code?: string };
       if (activeReadError.code === 'BLE_ACTIVE_READ_CANCELLED') {
         this.log(`Active BLE read cancelled: ${activeReadError.message}`);
       } else {
-        this.error('Could not connect to Senso4s device', activeReadError);
-        await this.setCapabilityValueIfChanged('alarm_connectivity', true).catch(this.error);
+        this.reportFailure('active read', activeReadError);
+        this.checkConnectivity().catch((cause) => this.reportFailure('connectivity', cause));
       }
     } finally {
       if (timeout) {
@@ -485,116 +612,121 @@ module.exports = class Senso4sDevice extends Homey.Device {
       if (this.activeReadCancellation?.attemptId === attemptId) {
         this.activeReadCancellation = null;
       }
+      controller.abort();
       await this.cleanupActiveConnection(attemptId, 'active BLE read finished');
+      this.releaseIfIdle();
+      this.diagnostic('active read finished', { elapsedMs: Date.now() - started, attemptId });
     }
   }
 
-  private async performActiveRead(attemptId: number) {
-    const advertisement = await this.findAdvertisement();
+  private async performActiveRead(attemptId: number, initial?: Homey.BleAdvertisement) {
+    const advertisement = initial || await this.findAdvertisement();
     this.assertActiveReadAttempt(attemptId);
-    this.log('Connecting for active BLE read', JSON.stringify({
-      uuid: advertisement.uuid,
-      address: advertisement.address,
-      rssi: advertisement.rssi,
-    }));
-
     if (advertisement.rssi <= MIN_ACTIVE_CONNECTION_RSSI) {
-      this.log(`Skipping active BLE read because RSSI is too low (${advertisement.rssi} dBm); gas capacity remains ${this.gasCapacityKg} kg until config can be read`);
-      await this.setUpdateMethod(this.hasFreshDecodedAdvertisement()
-        ? 'Advertisements'
-        : 'Waiting for advertisement');
-      this.assertActiveReadAttempt(attemptId);
+      await this.setUpdateMethod(this.hasFreshDecodedAdvertisement() ? 'Advertisements' : 'Waiting for advertisement');
       return;
     }
 
-    const peripheral = await advertisement.connect();
+    const work = bleWork(this.homey.ble);
+    const release = work.claim(advertisement.uuid);
+    if (!release) return;
+    this.releasePeripheral = release;
+    const started = Date.now();
+    const peripheral = await work.connect(advertisement, this.controller!.signal);
+    this.diagnostic('connected', { setupAndQueueMs: Date.now() - started, attemptId });
     if (!this.isActiveReadAttempt(attemptId)) {
       await this.disconnectPeripheral(peripheral, 'late active BLE connection');
       this.assertActiveReadAttempt(attemptId);
     }
     this.activePeripheral = { attemptId, peripheral };
-
-    await this.setCapabilityValueIfChanged('alarm_connectivity', false);
-    this.assertActiveReadAttempt(attemptId);
-    await this.setUpdateMethod('Active read');
     this.assertActiveReadAttempt(attemptId);
 
     const config = await peripheral.read(SERVICE_UUID, CHAR_CONFIG_UUID)
-      .then((data: Buffer) => {
-        const configValue = parseCylinderConfig(data);
-        this.log('Config characteristic', JSON.stringify({
-          uuid: CHAR_CONFIG_UUID,
-          raw: data.toString('hex'),
-          decoded: configValue ? {
-            emptyWeightKg: configValue.emptyWeightKg,
-            gasCapacityKg: configValue.gasCapacityKg,
-            usageMode: USAGE_MODE_NAMES[configValue.usageMode],
-          } : null,
-        }));
-        return configValue;
-      })
-      .catch((error: Error) => {
-        this.log('Could not read Senso4s config characteristic', error.message);
+      .then(parseCylinderConfig)
+      .catch((error) => {
+        this.reportFailure('configuration read', error);
         return null;
       });
     this.assertActiveReadAttempt(attemptId);
-
     if (config?.gasCapacityKg) {
       this.gasCapacityKg = config.gasCapacityKg;
-      await this.setSettings({ gas_capacity_kg: config.gasCapacityKg }).catch((error: Error) => {
-        this.log('Could not persist gas capacity setting', error.message);
-      });
-      this.assertActiveReadAttempt(attemptId);
+      if (this.getSetting('gas_capacity_kg') !== config.gasCapacityKg) {
+        await this.setSettings({ gas_capacity_kg: config.gasCapacityKg }).catch((error) => {
+          this.reportFailure('persist configuration', error);
+        });
+        this.assertActiveReadAttempt(attemptId);
+      }
     }
 
-    const levelByte = await this.readLevelByte(peripheral);
-    this.assertActiveReadAttempt(attemptId);
-    if (typeof levelByte === 'number') {
-      const level = interpretLevelByte(levelByte);
-      this.log('Level decoded', JSON.stringify({
-        rawByte: `0x${levelByte.toString(16).padStart(2, '0')}`,
-        level: this.summarizeLevel(level),
-      }));
-      await this.applyLevelInterpretation(level);
+    const levelByte = await this.readLevelByte(peripheral, attemptId).catch((error) => {
       this.assertActiveReadAttempt(attemptId);
-    }
+      this.reportFailure('level discovery', error);
+      return null;
+    });
+    this.assertActiveReadAttempt(attemptId);
+    if (typeof levelByte === 'number') await this.publishLevel(levelByte, attemptId);
 
     if (this.getStore().isPlusModel === true) {
-      await this.readPlusTemperature(peripheral);
+      const temperature = await peripheral.read(PLUS_SERVICE_UUID, PLUS_CHAR_TEMPERATURE_UUID)
+        .then(parsePlusTemperature).catch((error) => {
+          this.reportFailure('temperature read', error);
+          return null;
+        });
       this.assertActiveReadAttempt(attemptId);
+      if (typeof temperature === 'number') {
+        this.recordCommunication(Date.now());
+        await this.publish(async () => {
+          this.assertActiveReadAttempt(attemptId);
+          await this.setUpdateMethod('Active read');
+          this.assertActiveReadAttempt(attemptId);
+          await this.setCapabilityValueIfChanged('measure_temperature', temperature);
+        });
+        this.assertActiveReadAttempt(attemptId);
+      }
     }
 
     const setupDate = await peripheral.read(SERVICE_UUID, CHAR_SETUP_DATE_UUID)
-      .then((data: Buffer) => {
-        const setupDateValue = parseSetupDate(data);
-        this.log('Setup date characteristic', JSON.stringify({
-          uuid: CHAR_SETUP_DATE_UUID,
-          raw: data.toString('hex'),
-          decoded: setupDateValue?.toISOString() || null,
-        }));
-        return setupDateValue;
-      })
-      .catch((error: Error) => {
-        this.log('Could not read Senso4s setup date characteristic', error.message);
+      .then(parseSetupDate).catch((error) => {
+        this.reportFailure('setup date read', error);
         return null;
       });
     this.assertActiveReadAttempt(attemptId);
-
     if (setupDate) {
-      const history = await this.readHistory(peripheral, setupDate);
+      await this.readHistory(peripheral, setupDate, attemptId);
       this.assertActiveReadAttempt(attemptId);
-      const latest = history[history.length - 1];
-      this.log('History decoded', JSON.stringify({
-        records: history.length,
-        latest: latest ? {
-          remainingGasKg: latest.remainingGasKg,
-          timestamp: latest.timestamp.toISOString(),
-        } : null,
-      }));
-      if (latest) {
-        await this.setCapabilityValueIfChanged('measure_gas_remaining', round(latest.remainingGasKg, 2));
-        this.assertActiveReadAttempt(attemptId);
+    }
+    await this.checkConnectivity();
+  }
+
+  private async publishLevel(levelByte: number, attemptId: number) {
+    this.assertActiveReadAttempt(attemptId);
+    const level = interpretLevelByte(levelByte);
+    if (level.gasLevelPercent !== null || level.needsCalibration || level.hasError || level.anomalies.length) {
+      // Keep the queued advertisement usable until the GATT level is dispatched.
+      // Later acknowledgments can cross the deadline without undoing that level.
+      const older = this.pendingAdvertisement;
+      if (this.hasFreshDecodedAdvertisement()) {
+        level.anomalies = Array.from(new Set([...this.headerAnomalies, ...level.anomalies]));
       }
+      this.recordCommunication(Date.now());
+      await this.publish(async () => {
+        this.assertActiveReadAttempt(attemptId);
+        await this.setUpdateMethod('Active read');
+        this.assertActiveReadAttempt(attemptId);
+        await this.applyLevelInterpretation(level, attemptId, () => {
+          if (!older) return;
+          older.levelSuperseded = true;
+          older.data = { ...older.data, ...level, gasLevelPercent: null };
+        });
+      });
+      this.assertActiveReadAttempt(attemptId);
+    }
+  }
+
+  private releaseIfIdle() {
+    if (!this.sdkRead && !this.activePeripheral && !this.disconnecting) {
+      this.releasePeripheral?.();
+      this.releasePeripheral = undefined;
     }
   }
 
@@ -604,6 +736,7 @@ module.exports = class Senso4sDevice extends Homey.Device {
 
   private assertActiveReadAttempt(attemptId: number) {
     if (this.isActiveReadAttempt(attemptId)) {
+      if (this.activePeripheral?.peripheral.isConnected === false) throw new Error('Peripheral disconnected');
       return;
     }
 
@@ -636,12 +769,13 @@ module.exports = class Senso4sDevice extends Homey.Device {
   }
 
   private async disconnectPeripheral(peripheral: Homey.BlePeripheral, reason: string) {
-    this.log(`Disconnecting Senso4s BLE peripheral: ${reason}`);
-    await this.settleWithTimeout(
-      Promise.resolve().then(() => peripheral.disconnect()),
-      BLE_CLEANUP_TIMEOUT_MS,
-      'BLE peripheral disconnect',
-    );
+    const started = Date.now();
+    this.disconnecting = Promise.resolve().then(() => peripheral.disconnect()).finally(() => {
+      this.disconnecting = undefined;
+      this.releaseIfIdle();
+      this.diagnostic('disconnect settled', { reason, elapsedMs: Date.now() - started });
+    });
+    await this.settleWithTimeout(this.disconnecting, BLE_CLEANUP_TIMEOUT_MS, 'BLE peripheral disconnect');
   }
 
   private async settleWithTimeout(operation: Promise<unknown>, timeoutMs: number, description: string) {
@@ -655,7 +789,7 @@ module.exports = class Senso4sDevice extends Homey.Device {
 
     await Promise.race([
       operation.catch((error: Error) => {
-        this.log(`${description} failed`, error.message);
+        this.log(`${description} failed`, failureKind(error));
       }),
       timeoutPromise,
     ]);
@@ -673,11 +807,16 @@ module.exports = class Senso4sDevice extends Homey.Device {
     this.shuttingDown = true;
     const { activeReadOperation } = this;
     this.cancelActiveRead(reason);
+    this.controller?.abort();
+    this.subscriptionWait?.abort();
+    this.pendingAdvertisement = undefined;
+    if (this.freshnessTimer) this.homey.clearTimeout(this.freshnessTimer);
+    this.freshnessTimer = null;
     this.clearTimers();
 
     this.shutdownOperation = (async () => {
       await this.stopAdvertisementSubscription().catch((error: Error) => {
-        this.log('BLE advertisement cleanup failed', error.message);
+        this.log('BLE advertisement cleanup failed', failureKind(error));
       });
       const ownedAttemptId = this.activePeripheral?.attemptId;
       if (typeof ownedAttemptId === 'number') {
@@ -685,7 +824,7 @@ module.exports = class Senso4sDevice extends Homey.Device {
       }
       if (activeReadOperation) {
         await activeReadOperation.catch((error: Error) => {
-          this.log('Active BLE read ended during shutdown', error.message);
+          this.log('Active BLE read ended during shutdown', failureKind(error));
         });
       }
     })();
@@ -693,165 +832,112 @@ module.exports = class Senso4sDevice extends Homey.Device {
     return this.shutdownOperation;
   }
 
-  private async readLevelByte(peripheral: Awaited<ReturnType<Awaited<ReturnType<typeof this.findAdvertisement>>['connect']>>) {
+  private async readLevelByte(peripheral: Homey.BlePeripheral, attemptId: number) {
     const direct = await peripheral.read(SERVICE_UUID, CHAR_LEVEL_UUID)
-      .then((data: Buffer) => {
-        this.log('Level characteristic direct read', JSON.stringify({
-          uuid: CHAR_LEVEL_UUID,
-          raw: data.toString('hex'),
-        }));
-        return data.length > 0 ? data[0] : null;
-      })
-      .catch((error: Error) => {
-        this.log('Could not read Senso4s level characteristic directly', error.message);
+      .catch((error) => {
+        this.reportFailure('direct level read', error);
         return null;
       });
+    this.assertActiveReadAttempt(attemptId);
+    if (Buffer.isBuffer(direct) && direct.length) return direct[0];
 
-    if (typeof direct === 'number') {
-      return direct;
-    }
+    await this.readNotifications(peripheral, CHAR_LEVEL_UUID, attemptId, async (data) => {
+      if (data.length) await this.publishLevel(data[0], attemptId);
+    });
+    return null;
+  }
 
-    const service = await peripheral.getService(SERVICE_UUID);
-    const characteristic = await service.getCharacteristic(CHAR_LEVEL_UUID);
-
-    return new Promise<number | null>((resolve) => {
-      let settled = false;
-      const timeout = this.homey.setTimeout(() => finish(null), 5000);
-      const finish = (value: number | null) => {
-        if (settled) {
-          return;
-        }
-
-        settled = true;
-        this.homey.clearTimeout(timeout);
-        this.settleWithTimeout(
-          Promise.resolve().then(() => characteristic.unsubscribeFromNotifications()),
-          BLE_CLEANUP_TIMEOUT_MS,
-          'Level notification cleanup',
-        ).then(
-          () => resolve(value),
-          (error: Error) => {
-            this.error('Level notification cleanup failed', error);
-            resolve(value);
-          },
-        );
-      };
-
-      characteristic.subscribeToNotifications((data: Buffer) => {
-        if (data.length > 0) {
-          this.log('Level notification', JSON.stringify({
-            uuid: CHAR_LEVEL_UUID,
-            raw: data.toString('hex'),
-          }));
-          finish(data[0]);
-        }
-      }).catch(() => {
-        finish(null);
-      });
+  private async readHistory(peripheral: Homey.BlePeripheral, setupDate: Date, attemptId: number) {
+    await this.readNotifications(peripheral, CHAR_HISTORY_UUID, attemptId, async (data) => {
+      const history = parseHistoryData(data, setupDate);
+      const latest = history[history.length - 1];
+      if (latest) {
+        await this.setCapabilityValueIfChanged('measure_gas_remaining', round(latest.remainingGasKg, 2), attemptId);
+      }
     });
   }
 
-  private async readPlusTemperature(peripheral: Awaited<ReturnType<Awaited<ReturnType<typeof this.findAdvertisement>>['connect']>>) {
-    await peripheral.read(PLUS_SERVICE_UUID, PLUS_CHAR_TEMPERATURE_UUID)
-      .then(async (data: Buffer) => {
-        const temperature = parsePlusTemperature(data);
-        this.log('Plus temperature characteristic', JSON.stringify({
-          uuid: PLUS_CHAR_TEMPERATURE_UUID,
-          raw: data.toString('hex'),
-          decoded: temperature,
-        }));
-        if (typeof temperature === 'number') {
-          await this.setCapabilityValueIfChanged('measure_temperature', temperature);
-        }
-      })
-      .catch((error: Error) => {
-        this.log('Could not read Senso4s Plus temperature characteristic', error.message);
-      });
-  }
-
-  private async readHistory(
-    peripheral: Awaited<ReturnType<Awaited<ReturnType<typeof this.findAdvertisement>>['connect']>>,
-    setupDate: Date,
+  private async readNotifications(
+    peripheral: Homey.BlePeripheral,
+    uuid: string,
+    attemptId: number,
+    publish: (data: Buffer) => Promise<void>,
   ) {
+    const started = Date.now();
     const service = await peripheral.getService(SERVICE_UUID);
-    const characteristic = await service.getCharacteristic(CHAR_HISTORY_UUID);
+    this.assertActiveReadAttempt(attemptId);
+    const characteristic = await service.getCharacteristic(uuid);
+    this.assertActiveReadAttempt(attemptId);
+
+    const history = uuid === CHAR_HISTORY_UUID;
+    this.diagnostic(history ? 'history discovery' : 'level discovery', { elapsedMs: Date.now() - started });
     const chunks: Buffer[] = [];
-
-    return new Promise<ReturnType<typeof parseHistoryData>>((resolve) => {
-      let quietTimer: NodeJS.Timeout | null = null;
-      let settled = false;
-      let timeout: NodeJS.Timeout | null = null;
-      const finish = () => {
-        if (settled) {
-          return;
-        }
-
+    const { signal } = this.controller!;
+    let finish!: () => void;
+    let settled = false;
+    let quietTimer: NodeJS.Timeout | undefined;
+    const response = new Promise<void>((resolve) => {
+      finish = () => {
+        if (settled) return;
         settled = true;
-        if (quietTimer) {
-          this.homey.clearTimeout(quietTimer);
-          quietTimer = null;
-        }
-        if (timeout) {
-          this.homey.clearTimeout(timeout);
-          timeout = null;
-        }
-        const raw = Buffer.concat(chunks);
-        this.log('History characteristic raw', JSON.stringify({
-          uuid: CHAR_HISTORY_UUID,
-          bytes: raw.length,
-          raw: raw.toString('hex'),
-        }));
-        const history = parseHistoryData(raw, setupDate);
-        this.settleWithTimeout(
-          Promise.resolve().then(() => characteristic.unsubscribeFromNotifications()),
-          BLE_CLEANUP_TIMEOUT_MS,
-          'History notification cleanup',
-        ).then(
-          () => resolve(history),
-          (error: Error) => {
-            this.error('History notification cleanup failed', error);
-            resolve(history);
-          },
-        );
+        this.homey.clearTimeout(timer);
+        if (quietTimer) this.homey.clearTimeout(quietTimer);
+        resolve();
       };
-
-      timeout = this.homey.setTimeout(finish, 5000);
-      characteristic.subscribeToNotifications((data: Buffer) => {
-        if (!settled && data.length > 0) {
-          this.log('History notification chunk', JSON.stringify({
-            uuid: CHAR_HISTORY_UUID,
-            raw: data.toString('hex'),
-          }));
-          chunks.push(data);
-          if (quietTimer) {
-            this.homey.clearTimeout(quietTimer);
-          }
-          quietTimer = this.homey.setTimeout(() => {
-            finish();
-          }, 1000);
-        }
-      }).then(() => {
-        if (!settled) {
-          return characteristic.write(Buffer.from([0x00, 0x00]));
-        }
-        return undefined;
-      }).catch(() => {
-        finish();
-      });
     });
+    const timer = this.homey.setTimeout(() => {
+      if (!settled) this.reportFailure(history ? 'history notification' : 'level notification', { code: 'BLE_RESPONSE_TIMEOUT' });
+      finish();
+    }, 5000);
+    signal.addEventListener('abort', finish, { once: true });
+    try {
+      // Do not race an unsubscribe against pending registration or a history request.
+      await characteristic.subscribeToNotifications((data: Buffer) => {
+        if (settled || !this.isActiveReadAttempt(attemptId) || !Buffer.isBuffer(data) || !data.length) return;
+        chunks.push(data);
+        if (!history) {
+          finish();
+        } else {
+          if (quietTimer) this.homey.clearTimeout(quietTimer);
+          quietTimer = this.homey.setTimeout(finish, 1000);
+        }
+      });
+      this.assertActiveReadAttempt(attemptId);
+      if (history && !settled) await characteristic.write(Buffer.from([0x00, 0x00]));
+      await response;
+    } catch (error) {
+      this.reportFailure(history ? 'history request' : 'level subscription', error);
+      chunks.length = 0;
+    } finally {
+      finish();
+      signal.removeEventListener('abort', finish);
+    }
+    // Publish a received sample without waiting for cleanup. The next GATT
+    // step and release of ownership must still wait for the real unsubscribe.
+    const cleanup = Promise.resolve().then(() => characteristic.unsubscribeFromNotifications())
+      .catch((error) => this.reportFailure('notification cleanup', error));
+    try {
+      this.assertActiveReadAttempt(attemptId);
+      if (chunks.length) await publish(Buffer.concat(chunks));
+    } finally {
+      await cleanup;
+    }
+  }
+
+  private async storeChanged(key: string, value: unknown, attemptId?: number) {
+    if (attemptId !== undefined) this.assertActiveReadAttempt(attemptId);
+    if (this.shuttingDown || JSON.stringify(this.getStore()[key]) === JSON.stringify(value)) return;
+    await this.setStoreValue(key, value).catch((error) => this.reportFailure('store update', error));
   }
 
   private async applyParsedData(parsed: NonNullable<ReturnType<typeof parseAdvertisement>>) {
     await this.syncPlusModelCapabilities(parsed.isPlusModel);
-    await this.setStoreValue('isPlusModel', parsed.isPlusModel).catch(() => undefined);
-    await this.setStoreValue('usageMode', USAGE_MODE_NAMES[parsed.usageMode]).catch(() => undefined);
-    await this.setStoreValue('anomalies', parsed.anomalies.map((anomaly) => ANOMALY_NAMES[anomaly])).catch(() => undefined);
-    await this.setStoreValue('errorDescription', parsed.errorCode ? ERROR_DESCRIPTIONS[parsed.errorCode] : null).catch(() => undefined);
+    await this.storeChanged('isPlusModel', parsed.isPlusModel);
+    await this.storeChanged('usageMode', USAGE_MODE_NAMES[parsed.usageMode]);
+    await this.storeChanged('anomalies', parsed.anomalies.map((anomaly) => ANOMALY_NAMES[anomaly]));
+    await this.storeChanged('errorDescription', parsed.errorCode ? ERROR_DESCRIPTIONS[parsed.errorCode] : null);
 
-    await this.setCapabilityValueIfChanged('measure_battery', parsed.batteryPercent);
-    if (parsed.errorCode === 0xfe) {
-      await this.setCapabilityValueIfChanged('measure_battery', 0);
-    }
+    await this.setCapabilityValueIfChanged('measure_battery', parsed.errorCode === 0xfe ? 0 : parsed.batteryPercent);
     await this.applyLevelInterpretation(parsed);
   }
 
@@ -861,31 +947,47 @@ module.exports = class Senso4sDevice extends Homey.Device {
     hasError: boolean;
     errorCode?: number | null;
     anomalies: AnomalyType[];
-  }) {
-    await this.setCapabilityValueIfChanged('alarm_needs_calibration', level.needsCalibration);
-    await this.setCapabilityValueIfChanged('alarm_device_error', level.hasError);
+  }, attemptId?: number, onCommit?: () => void) {
+    if (level.gasLevelPercent === null) onCommit?.();
+    await this.setCapabilityValueIfChanged('alarm_needs_calibration', level.needsCalibration, attemptId);
+    await this.setCapabilityValueIfChanged('alarm_device_error', level.hasError, attemptId);
 
     if (this.hasCapability('alarm_senso_anomaly')) {
-      await this.setCapabilityValueIfChanged('alarm_senso_anomaly', level.anomalies.length > 0);
+      await this.setCapabilityValueIfChanged('alarm_senso_anomaly', level.anomalies.length > 0, attemptId);
     }
     if (this.hasCapability('alarm_temperature_anomaly')) {
-      await this.setCapabilityValueIfChanged('alarm_temperature_anomaly', level.anomalies.includes(AnomalyType.TEMPERATURE));
+      await this.setCapabilityValueIfChanged('alarm_temperature_anomaly', level.anomalies.includes(AnomalyType.TEMPERATURE), attemptId);
     }
     if (this.hasCapability('alarm_incline_anomaly')) {
-      await this.setCapabilityValueIfChanged('alarm_incline_anomaly', level.anomalies.includes(AnomalyType.INCLINE));
+      await this.setCapabilityValueIfChanged('alarm_incline_anomaly', level.anomalies.includes(AnomalyType.INCLINE), attemptId);
     }
     if (this.hasCapability('alarm_motion')) {
-      await this.setCapabilityValueIfChanged('alarm_motion', level.anomalies.includes(AnomalyType.MOTION));
+      await this.setCapabilityValueIfChanged('alarm_motion', level.anomalies.includes(AnomalyType.MOTION), attemptId);
     }
 
     if (typeof level.gasLevelPercent === 'number') {
-      await this.updateGasLevelDelta(level.gasLevelPercent);
-      await this.setCapabilityValueIfChanged('measure_gas_level', level.gasLevelPercent);
-      await this.recalculateDerivedValues(level.gasLevelPercent);
+      await this.publishGasLevel(level.gasLevelPercent, attemptId, onCommit);
     }
   }
 
-  private async updateGasLevelDelta(gasLevelPercent: number) {
+  private async settleLevelWrites(writes: Promise<void>[]) {
+    // A rejection must not release the publication queue ahead of a delayed store write.
+    const failures: unknown[] = [];
+    await Promise.all(writes.map((write) => write.catch((error) => {
+      failures.push(error);
+    })));
+    if (failures.length) throw failures[0];
+  }
+
+  private async publishGasLevel(gasLevelPercent: number, attemptId?: number, onCommit?: () => void) {
+    const commit = () => {
+      if (attemptId !== undefined) this.assertActiveReadAttempt(attemptId);
+      onCommit?.();
+      return this.settleLevelWrites([
+        this.setCapabilityValueIfChanged('measure_gas_level', gasLevelPercent, attemptId),
+        this.recalculateDerivedValues(gasLevelPercent, attemptId),
+      ]);
+    };
     const store = this.getStore();
     const previousGasLevel = typeof store.lastGasLevelPercent === 'number'
       ? store.lastGasLevelPercent
@@ -896,12 +998,16 @@ module.exports = class Senso4sDevice extends Homey.Device {
     const now = Date.now();
 
     if (previousGasLevel === null || previousTimestamp === null) {
-      await this.setStoreValue('lastGasLevelPercent', gasLevelPercent).catch(() => undefined);
-      await this.setStoreValue('lastGasLevelAt', now).catch(() => undefined);
+      await this.settleLevelWrites([
+        commit(),
+        this.storeChanged('lastGasLevelPercent', gasLevelPercent, attemptId),
+        this.storeChanged('lastGasLevelAt', now, attemptId),
+      ]);
       return;
     }
 
     if (previousGasLevel === gasLevelPercent) {
+      await commit();
       return;
     }
 
@@ -909,100 +1015,114 @@ module.exports = class Senso4sDevice extends Homey.Device {
     const elapsedHours = Math.max((now - previousTimestamp) / 3600000, 1 / 60);
     const deltaPerHour = delta / elapsedHours;
 
-    this.log('Gas level change', JSON.stringify({
+    this.diagnostic('gas level change', {
       previousGasLevelPercent: previousGasLevel,
       gasLevelPercent,
       deltaPercentPoints: delta,
       elapsedHours: round(elapsedHours, 3),
       deltaPercentPointsPerHour: round(deltaPerHour, 2),
-    }));
-
-    await this.setCapabilityValueIfChanged('measure_gas_level_delta', delta);
-    await this.setCapabilityValueIfChanged('measure_gas_level_delta_hour', round(deltaPerHour, 2));
-    await this.triggerGasLevelChangedFlow({
-      gas_level: gasLevelPercent,
-      previous_gas_level: previousGasLevel,
-      delta,
-      delta_per_hour: round(deltaPerHour, 2),
-      elapsed_hours: round(elapsedHours, 2),
     });
-    await this.setStoreValue('lastGasLevelPercent', gasLevelPercent).catch(() => undefined);
-    await this.setStoreValue('lastGasLevelAt', now).catch(() => undefined);
+
+    await this.setCapabilityValueIfChanged('measure_gas_level_delta', delta, attemptId);
+    await this.setCapabilityValueIfChanged('measure_gas_level_delta_hour', round(deltaPerHour, 2), attemptId);
+    // Dispatch level, comparison baseline and Flow together. A delayed acknowledgment
+    // must not let an older snapshot fire a reverse change after the deadline.
+    await this.settleLevelWrites([
+      commit(),
+      this.storeChanged('lastGasLevelPercent', gasLevelPercent, attemptId),
+      this.storeChanged('lastGasLevelAt', now, attemptId),
+      this.triggerGasLevelChangedFlow({
+        gas_level: gasLevelPercent,
+        previous_gas_level: previousGasLevel,
+        delta,
+        delta_per_hour: round(deltaPerHour, 2),
+        elapsed_hours: round(elapsedHours, 2),
+      }),
+    ]);
   }
 
-  private async recalculateDerivedValues(gasLevel = this.getCapabilityValue('measure_gas_level')) {
+  private async recalculateDerivedValues(gasLevel = this.getCapabilityValue('measure_gas_level'), attemptId?: number) {
     if (typeof gasLevel !== 'number') {
       return;
     }
 
-    await this.setCapabilityValueIfChanged('measure_gas_remaining', round((gasLevel / 100) * this.gasCapacityKg, 2));
-    await this.setCapabilityValueIfChanged('alarm_tank_empty', gasLevel <= this.lowLevelThreshold);
+    await this.settleLevelWrites([
+      this.setCapabilityValueIfChanged('measure_gas_remaining', round((gasLevel / 100) * this.gasCapacityKg, 2), attemptId),
+      this.setCapabilityValueIfChanged('alarm_tank_empty', gasLevel <= this.lowLevelThreshold, attemptId),
+    ]);
   }
 
-  private summarizeParsedAdvertisement(parsed: NonNullable<ReturnType<typeof parseAdvertisement>>) {
-    const level = this.summarizeLevel(parsed);
-    return {
-      manufacturerId: parsed.manufacturerId ? `0x${parsed.manufacturerId.toString(16).padStart(4, '0')}` : null,
-      macAddress: parsed.macAddress,
-      model: parsed.isPlusModel ? 'Plus' : 'Basic',
-      usageMode: USAGE_MODE_NAMES[parsed.usageMode],
-      batteryPercent: parsed.batteryPercent,
-      gasLevelPercent: level.gasLevelPercent,
-      needsCalibration: level.needsCalibration,
-      hasError: level.hasError,
-      errorCode: level.errorCode,
-      errorDescription: level.errorDescription,
-      anomalies: level.anomalies,
-    };
-  }
-
-  private summarizeLevel(level: {
-    gasLevelPercent: number | null;
-    needsCalibration: boolean;
-    hasError: boolean;
-    errorCode: number | null;
-    anomalies: AnomalyType[];
-  }) {
-    return {
-      gasLevelPercent: level.gasLevelPercent,
-      needsCalibration: level.needsCalibration,
-      hasError: level.hasError,
-      errorCode: level.errorCode,
-      errorDescription: level.errorCode ? ERROR_DESCRIPTIONS[level.errorCode] : null,
-      anomalies: level.anomalies.map((anomaly) => ANOMALY_NAMES[anomaly]),
-    };
+  private freshnessMs() {
+    return this.connectionIntervalMinutes * 60000;
   }
 
   private hasFreshDecodedAdvertisement() {
-    return Date.now() - this.lastDecodedAdvertisementAt < this.connectionIntervalMinutes * 60 * 1000;
+    return this.lastDecodedAdvertisementAt > 0 && Date.now() - this.lastDecodedAdvertisementAt < this.freshnessMs();
   }
 
-  private shouldHandleSubscriptionAdvertisement(advertisement: BleAdvertisementLike) {
-    const now = Date.now();
-    const fingerprint = [
-      advertisement.uuid,
-      advertisement.address,
-      advertisement.manufacturerData?.toString('hex') || '',
-    ].join('|');
+  private recordCommunication(at: number) {
+    const first = !this.lastCommunicationAt;
+    this.lastCommunicationAt = Math.max(at, this.lastCommunicationAt);
+    if (first || !this.freshnessTimer) this.scheduleFreshnessCheck();
+    // Communication can recover even while an unrelated Homey write is stalled.
+    this.checkConnectivity().catch((error) => this.reportFailure('connectivity', error));
+  }
 
-    if (
-      fingerprint === this.lastHandledSubscriptionAdvertisementFingerprint
-      && now - this.lastHandledSubscriptionAdvertisementAt < 60 * 1000
-    ) {
-      return false;
+  private scheduleFreshnessCheck() {
+    if (this.freshnessTimer) this.homey.clearTimeout(this.freshnessTimer);
+    this.freshnessTimer = null;
+    const baseline = this.lastCommunicationAt || this.monitoringStartedAt;
+    if (this.shuttingDown || !baseline) return;
+    const remaining = baseline + this.freshnessMs() - Date.now();
+    if (remaining <= 0) {
+      this.checkConnectivity().catch((error) => this.reportFailure('connectivity', error));
+      return;
     }
+    this.freshnessTimer = this.homey.setTimeout(() => {
+      this.freshnessTimer = null;
+      this.scheduleFreshnessCheck();
+    }, remaining);
+  }
 
-    this.lastHandledSubscriptionAdvertisementFingerprint = fingerprint;
-    this.lastHandledSubscriptionAdvertisementAt = now;
+  private async checkConnectivity() {
+    if (this.shuttingDown || this.checkingConnectivity) return;
+    this.checkingConnectivity = true;
+    const stale = () => !this.lastCommunicationAt || Date.now() - this.lastCommunicationAt >= this.freshnessMs();
+    try {
+      let value;
+      do {
+        value = stale();
+        await this.setCapabilityValueIfChanged('alarm_connectivity', value);
+      } while (!this.shuttingDown && value !== stale());
+    } finally {
+      this.checkingConnectivity = false;
+    }
+  }
+
+  private shouldLog(operation: string) {
+    const now = Date.now();
+    const previous = this.diagnostics.get(operation);
+    if (previous !== undefined && now - previous < 60000) return false;
+    this.diagnostics.set(operation, now);
     return true;
+  }
+
+  private diagnostic(operation: string, details: Record<string, unknown>) {
+    if (this.homey.env?.BLE_DEBUG !== '1' || !this.shouldLog(operation)) return;
+    this.log('BLE', operation, { ...details, ...bleWork(this.homey.ble).stats() });
+  }
+
+  private reportFailure(operation: string, error: unknown) {
+    if (!this.shuttingDown && this.shouldLog(operation)) this.error('BLE', operation, failureKind(error));
   }
 
   private async setUpdateMethod(method: string) {
     await this.setCapabilityValueIfChanged('meter_update_method', method);
   }
 
-  private async setCapabilityValueIfChanged(capability: string, value: boolean | number | string | null) {
-    if (!this.hasCapability(capability)) {
+  private async setCapabilityValueIfChanged(capability: string, value: boolean | number | string | null, attemptId?: number) {
+    if (attemptId !== undefined) this.assertActiveReadAttempt(attemptId);
+    if (this.shuttingDown || !this.hasCapability(capability)) {
       return;
     }
 
@@ -1012,7 +1132,10 @@ module.exports = class Senso4sDevice extends Homey.Device {
     }
 
     await this.setCapabilityValue(capability, value);
-    await this.triggerAlarmFlowIfNeeded(capability, value);
+    // Finish an accepted alarm transition even if the BLE deadline passed during
+    // the write. A subsequent identical reading will not trigger it again.
+    if (!this.shuttingDown) await this.triggerAlarmFlowIfNeeded(capability, value);
+    if (attemptId !== undefined) this.assertActiveReadAttempt(attemptId);
   }
 
   private async triggerAlarmFlowIfNeeded(capability: string, value: boolean | number | string | null) {
@@ -1035,6 +1158,7 @@ module.exports = class Senso4sDevice extends Homey.Device {
     delta_per_hour: number;
     elapsed_hours: number;
   }) {
+    if (this.shuttingDown) return;
     await this.homey.flow.getDeviceTriggerCard('gas_level_changed').trigger(this, tokens, {}).catch(this.error);
   }
 

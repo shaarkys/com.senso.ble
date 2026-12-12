@@ -34,5 +34,8 @@
   },
   "1.0.11": {
     "en": "Fixed Senso4s BLE advertisement subscriptions to use the correct peripheral UUID and explicit unsubscription, while preserving polling fallback and safe shutdown cleanup."
+  },
+  "1.1.0": {
+    "en": "Improved Bluetooth reliability and reduced false connection alerts for Senso4s sensors."
   }
 }
